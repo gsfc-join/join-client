@@ -32,20 +32,35 @@ def plan(run, run_id: str, github_token: str | None = None) -> dict:
     - "regrids":  one task per (source, date) that regrids it;
     - "stack":    the task that combines every source per date.
 
-    Per-run files go under {output_prefix}/{run_id}/, as in the cloud.
+    As in the cloud, regridded files go to the source's folder in the cache
+    (`join_core.cache`), and dates already there are reused instead of
+    prepared and regridded again; SlideRule's points go to a folder that later
+    runs over the same area reuse (`join_core.tasks.sliderule_fetch.points_folder`).
     """
     from dask import delayed
+    from join_core.cache import cached_dates
 
     prepared, regrids = [], []
     for s in run.sources:
-        found = delayed(find_step, pure=False)(s, run.dates, run.grid) if s.source.found_by_search() else None
+        cached = cached_dates(s.regrid_folder, run.dates) if run.use_cache and not s.overwrite else {}
+        todo = [d for d in run.dates if d not in cached]
+        for date, uri in cached.items():
+            prepared.append(delayed(reused_prepare_step, pure=False)())
+            regrids.append(delayed(reused_regrid_step, pure=False)(s.name, date, uri))
+        if not todo:
+            log.info("Planned %s: every date reused", s.name)
+            continue
+        found = delayed(find_step, pure=False)(s, todo, run.grid) if s.source.found_by_search() else None
         weights = delayed(weights_step, pure=False)(s, run.grid) if s.regridder.name == "esmf" else None
-        for date in run.dates:
-            ready = delayed(prepare_step, pure=False)(s, run.grid, date, found, run_id, github_token)
+        points = delayed(points_step, pure=False)(s, run.grid) if s.source.access.kind == "sliderule" else None
+        for date in todo:
+            ready = delayed(prepare_step, pure=False)(s, run.grid, date, found, run_id, github_token,
+                                                      points=points, use_cache=run.use_cache)
             prepared.append(ready)
-            regrids.append(delayed(regrid_step, pure=False)(s, run.grid, date, ready, weights, found, run_id))
-        log.info("Planned %s: %s access, %s regridder, %d dates",
-                 s.name, s.source.access.kind, s.regridder.name, len(run.dates))
+            regrids.append(delayed(regrid_step, pure=False)(s, run.grid, date, ready, weights, found, run_id,
+                                                            points=points))
+        log.info("Planned %s: %s access, %s regridder, %d dates (%d reused)",
+                 s.name, s.source.access.kind, s.regridder.name, len(todo), len(cached))
     return {"prepared": prepared, "regrids": regrids, "stack": delayed(stack_step, pure=False)(run, regrids)}
 
 
@@ -66,13 +81,32 @@ def weights_step(s, grid):
                                           overwrite=s.overwrite, n_cores=1), limit="esmf")
 
 
-def prepare_step(s, grid, date, found, run_id, github_token=None):
-    """Get one date's data ready: virtualize (Icechunk) or fetch (SlideRule);
-    nothing for sources read directly (SFTP)."""
+def reused_prepare_step():
+    """Nothing to prepare for a date whose regridded file is reused."""
+    return {"value": None}
+
+
+def reused_regrid_step(source, date, uri):
+    """A date whose regridded file an earlier run made."""
+    return {"source": source, "date": date, "output_uri": uri}
+
+
+def points_step(s, grid):
+    """The folder a SlideRule source's points are kept in, shared by runs over the same area."""
+    from join_core.tasks.sliderule_fetch import points_folder
+
+    return attempt(lambda: points_folder(s.cache_prefix, s.name, grid,
+                                         getattr(s.access_options, "atl06_parms", None)))
+
+
+def prepare_step(s, grid, date, found, run_id, github_token=None, points=None, use_cache=True):
+    """Get one date's data ready: virtualize (Icechunk) or fetch (SlideRule,
+    unless its points are kept already); nothing for sources read directly (SFTP)."""
     from join_core.tasks import sliderule_fetch, virtualize
 
-    if failed(found):
-        return found
+    for dependency in (found, points):
+        if failed(dependency):
+            return dependency
     kind = s.source.access.kind
     if kind == "icechunk":
         if found is not None and not files_on(found, date):
@@ -80,25 +114,24 @@ def prepare_step(s, grid, date, found, run_id, github_token=None):
         return attempt(lambda: virtualize(s.name, date, s.store_uri, token=earthdata_token(s),
                                           uris=files_on(found, date), overwrite=s.overwrite), limit="icechunk")
     if kind == "sliderule":
-        return attempt(lambda: sliderule_fetch(s.name, date, grid, f"{s.output_prefix}/{run_id}",
+        return attempt(lambda: sliderule_fetch(s.name, date, grid, points["value"],
                                                getattr(s.access_options, "atl06_parms", None),
-                                               github_token=github_token))
+                                               github_token=github_token, use_cache=use_cache))
     return {"value": None}
 
 
-def regrid_step(s, grid, date, prepared, weights, found, run_id):
+def regrid_step(s, grid, date, prepared, weights, found, run_id, points=None):
     """Regrid one date once its data (and weights) are ready.
     Returns {source, date, output_uri} or {source, date, error}."""
     from join_core.tasks import point_cloud_regrid, pyresample_regrid, sparse_regrid
 
-    for dependency in (found, weights, prepared):
+    for dependency in (found, weights, points, prepared):
         if failed(dependency):
             return {"source": s.name, "date": date, "error": dependency["error"]}
     if found is not None and not files_on(found, date):
         return {"source": s.name, "date": date, "output_uri": None}   # no data for this date
 
-    run_dir = f"{s.output_prefix}/{run_id}"
-    out = f"{run_dir}/{date}.nc"
+    out = f"{s.regrid_folder}/{date}.nc"
     common = dict(store_uri=s.store_uri, token=earthdata_token(s), options=s.options.model_dump())
     limit = "sftp" if s.source.access.kind == "sftp" else None
     if s.regridder.name == "esmf":
@@ -110,7 +143,7 @@ def regrid_step(s, grid, date, prepared, weights, found, run_id):
             tiled=s.regrid_options.tiled,
             uris=files_on(found, date), **common), limit=limit)
     else:
-        result = attempt(lambda: point_cloud_regrid(s.name, f"{run_dir}/{date}.parquet", grid, out))
+        result = attempt(lambda: point_cloud_regrid(s.name, f"{points['value']}/{date}.parquet", grid, out))
     if failed(result):
         return {"source": s.name, "date": date, "error": result["error"]}
     return {"source": s.name, "date": date, "output_uri": result["value"]}

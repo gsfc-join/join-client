@@ -23,6 +23,7 @@ class BaseClient:
         output_nodata: Optional[str] = None,
         max_date_concurrency: Optional[int] = None,
         output_prefix: Optional[str] = None,
+        use_cache: bool = True,
     ) -> SubmitResponse:
         """Start a run: regrid several sources onto one grid over a date range,
         and combine them into one file per date.
@@ -53,6 +54,8 @@ class BaseClient:
             output_nodata: How missing values are written: "-9999" (default) or "nan".
             max_date_concurrency: How many dates the cloud processes at once (default 5).
             output_prefix: Write the combined files somewhere else.
+            use_cache: Reuse what earlier runs fetched, if it's still kept
+                (ICESat-2's points from SlideRule). False fetches again.
 
         Returns:
             The new run's id.
@@ -84,6 +87,8 @@ class BaseClient:
         optional = {"end_date": end_date, "output_nodata": output_nodata,
                     "max_date_concurrency": max_date_concurrency, "output_prefix": output_prefix}
         body.update({k: v for k, v in optional.items() if v is not None})
+        if not use_cache:
+            body["use_cache"] = False
         return self._start(body)
 
     def wait_for_completion(

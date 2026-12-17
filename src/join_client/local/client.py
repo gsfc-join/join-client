@@ -150,7 +150,8 @@ def local_defaults(workdir: Path):
 
     `workdir/results` holds the combined files; `workdir/stores`,
     `workdir/weights` and `workdir/outputs` hold each source's store, cached
-    weights and regridded files.
+    weights and regridded files; `workdir/cache` holds what later runs can
+    reuse (SlideRule's points).
     """
     from join_core.runs import Defaults, Storage
     from join_core.sources import SOURCES
@@ -158,6 +159,7 @@ def local_defaults(workdir: Path):
     return Defaults(
         sources=list(SOURCES),
         output_prefix=str(workdir / "results"),
+        cache_prefix=str(workdir / "cache"),
         storage={
             name: Storage(store_uri=str(workdir / "stores" / name),
                           weights_prefix=str(workdir / "weights" / name),
